@@ -20,6 +20,88 @@ VAL_FILE = DATA_DIR / "test.jsonl"
 PROMPT_FILE = PROJ_ROOT / "prompts/r1_zero.prompt"
 CONFIG_FILE = PROJ_ROOT / "configs/grpo.yml"
 
+
+def _select_rollout_prompt_batch(
+    train: list[dict],
+    step: int,
+    rollout_batch_size: int,
+    group_size: int,
+) -> list[dict]:
+    assert rollout_batch_size % group_size == 0
+    prompt_batch_size = rollout_batch_size // group_size
+    num_batches = len(train) // prompt_batch_size
+    assert num_batches > 0
+
+    batch_idx = step % num_batches
+    start = batch_idx * prompt_batch_size
+    return train[start:start + prompt_batch_size]
+
+
+def _format_swanlab_metrics(
+    metrics: dict[str, object],
+    prefix: str,
+) -> dict[str, object]:
+    formatted = {}
+    for key, value in metrics.items():
+        if torch.is_tensor(value):
+            value = value.detach().float().cpu()
+            formatted[f"{prefix}/{key}"] = value.item() if value.numel() == 1 else value.tolist()
+        else:
+            formatted[f"{prefix}/{key}"] = value
+    return formatted
+
+
+def _init_swanlab(cfg: dict):
+    logging_cfg = cfg.get("logging", {}).get("swanlab", {})
+    if not logging_cfg.get("enabled", True):
+        return None
+
+    try:
+        import swanlab
+    except ImportError as e:
+        raise RuntimeError("SwanLab logging is enabled, but swanlab is not installed.") from e
+
+    swanlab.init(
+        project=logging_cfg.get("project", "cs336-alignment-grpo"),
+        experiment_name=logging_cfg.get("experiment_name"),
+        config=cfg,
+    )
+    return swanlab
+
+
+def _log_swanlab(swanlab, metrics: dict[str, object], prefix: str, step: int) -> None:
+    if swanlab is None:
+        return
+    swanlab.log(_format_swanlab_metrics(metrics, prefix), step=step)
+
+
+def _finish_swanlab(swanlab) -> None:
+    if swanlab is not None and hasattr(swanlab, "finish"):
+        swanlab.finish()
+
+
+def _save_checkpoint(
+    model: PreTrainedModel,
+    tokenizer: PreTrainedTokenizer,
+    optimizer: Optimizer,
+    output_dir: str | Path,
+    step: int,
+    cfg: dict,
+) -> Path:
+    checkpoint_dir = Path(output_dir) / f"step_{step:06d}"
+    checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    model.save_pretrained(checkpoint_dir)
+    tokenizer.save_pretrained(checkpoint_dir)
+    torch.save(
+        {
+            "step": step,
+            "optimizer": optimizer.state_dict(),
+            "config": cfg,
+        },
+        checkpoint_dir / "training_state.pt",
+    )
+    return checkpoint_dir
+
 def grpo_train_step(
     model: PreTrainedModel,
     tokenizer: PreTrainedTokenizer,
@@ -183,9 +265,6 @@ def main():
         model_name
     )
 
-    server.start()
-    server.init_weight_sync(model.device)
-
     lr = cfg["grpo"]["lr"]
     weight_decay = cfg["grpo"]["weight_decay"]
     group_size = cfg["grpo"]["group_size"]
@@ -194,49 +273,86 @@ def main():
     max_grad_norm = cfg["grpo"]["max_grad_norm"]
     eval_interval = cfg["grpo"]["eval_interval"]
     num_rollout_steps = cfg["grpo"]["num_rollout_steps"]
+    log_interval = cfg.get("logging", {}).get("log_interval", 1)
+    checkpoint_cfg = cfg.get("checkpoint", {})
+    checkpoint_output_dir = checkpoint_cfg.get("output_dir", "checkpoints/grpo")
+    checkpoint_save_interval = checkpoint_cfg.get("save_interval", 100)
 
-    train = train[:len(train) // rollout_batch_size * rollout_batch_size]
+    assert rollout_batch_size % group_size == 0
+    prompt_batch_size = rollout_batch_size // group_size
+    train = train[:len(train) // prompt_batch_size * prompt_batch_size]
     assert len(train) > 0
-    assert len(train) % rollout_batch_size == 0
+    assert len(train) % prompt_batch_size == 0
 
     optimizer = torch.optim.AdamW(
         model.parameters(), lr=lr, betas=(0.9, 0.95), weight_decay=weight_decay
     )
-    for t in range(num_rollout_steps):
-        num_batches = len(train) // rollout_batch_size
-        batch_idx = t % num_batches
-        prompt_batch_size = rollout_batch_size // group_size
-        start = batch_idx * prompt_batch_size
-        sub_train = train[start:start + prompt_batch_size]
-        prompts = [data["prompt"] for data in sub_train for _ in range(group_size)]
-        ground_truths = [data["answer"] for data in sub_train for _ in range(group_size)]
-        responses = server.generate_completions(prompts, sample_param, batch_size=16)
-        responses = [response.text for response in responses]
+    swanlab = None
+    try:
+        server.start()
+        server.init_weight_sync(str(model.device))
+        swanlab = _init_swanlab(cfg)
 
-        loss, metadata = grpo_train_step(
-            model,
-            tokenizer,
-            optimizer,
-            gradient_accumulation_steps,
-            max_grad_norm,
-            r1_zero_reward_fn,
-            prompts,
-            responses,
-            ground_truths,
-            group_size,
-        )
-        server.sync_policy_weights(model)
+        for t in range(num_rollout_steps):
+            step = t + 1
+            sub_train = _select_rollout_prompt_batch(
+                train=train,
+                step=t,
+                rollout_batch_size=rollout_batch_size,
+                group_size=group_size,
+            )
+            prompts = [data["prompt"] for data in sub_train for _ in range(group_size)]
+            ground_truths = [data["answer"] for data in sub_train for _ in range(group_size)]
+            responses = server.generate_completions(prompts, sample_param, batch_size=16)
+            responses = [response.text for response in responses]
 
-        if t % eval_interval == 0:
-            eval_prompts = [data["prompt"] for data in val]
-            eval_answer = [data["answer"] for data in val]
-            eval_responses = server.generate_completions(eval_prompts, sample_param, batch_size=8)
-            eval_responses = [response.text for response in eval_responses]
-            rewards, meta_r = compute_rollout_rewards(r1_zero_reward_fn, eval_responses, eval_answer)
-    server.stop()
+            loss, metadata = grpo_train_step(
+                model,
+                tokenizer,
+                optimizer,
+                gradient_accumulation_steps,
+                max_grad_norm,
+                r1_zero_reward_fn,
+                prompts,
+                responses,
+                ground_truths,
+                group_size,
+            )
+            server.sync_policy_weights(model)
+
+            if log_interval > 0 and step % log_interval == 0:
+                _log_swanlab(swanlab, metadata, "train", step)
+
+            if eval_interval > 0 and step % eval_interval == 0:
+                eval_prompts = [data["prompt"] for data in val]
+                eval_answer = [data["answer"] for data in val]
+                eval_responses = server.generate_completions(eval_prompts, sample_param, batch_size=8)
+                eval_responses = [response.text for response in eval_responses]
+                rewards, meta_r = compute_rollout_rewards(r1_zero_reward_fn, eval_responses, eval_answer)
+                eval_metrics = {
+                    **meta_r,
+                    "num_eval_examples": len(eval_answer),
+                }
+                _log_swanlab(swanlab, eval_metrics, "eval", step)
+
+            if checkpoint_save_interval > 0 and step % checkpoint_save_interval == 0:
+                checkpoint_dir = _save_checkpoint(
+                    model=model,
+                    tokenizer=tokenizer,
+                    optimizer=optimizer,
+                    output_dir=checkpoint_output_dir,
+                    step=step,
+                    cfg=cfg,
+                )
+                _log_swanlab(
+                    swanlab,
+                    {"checkpoint_step": step, "checkpoint_dir": str(checkpoint_dir)},
+                    "checkpoint",
+                    step,
+                )
+    finally:
+        server.stop()
+        _finish_swanlab(swanlab)
 
 if __name__ == "__main__":
     main()
-
-
-

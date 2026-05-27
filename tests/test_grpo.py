@@ -1,6 +1,12 @@
 import pytest
 import torch
 
+from cs336_alignment.grpo import (
+    _format_swanlab_metrics,
+    _save_checkpoint,
+    _select_rollout_prompt_batch,
+)
+
 from .adapters import (
     run_aggregate_loss_across_microbatch as aggregate_loss_across_microbatch,
     run_compute_group_normalized_rewards as compute_group_normalized_rewards,
@@ -28,6 +34,72 @@ def _train_step_snapshot(
 
 def _train_step_optimizer(model: torch.nn.Module) -> torch.optim.Optimizer:
     return torch.optim.SGD(model.parameters(), lr=1e-3)
+
+
+def test_select_rollout_prompt_batch_uses_rollout_size_after_repetition():
+    train = [{"id": idx} for idx in range(10)]
+
+    first_batch = _select_rollout_prompt_batch(
+        train=train,
+        step=0,
+        rollout_batch_size=4,
+        group_size=2,
+    )
+    wrap_batch = _select_rollout_prompt_batch(
+        train=train,
+        step=5,
+        rollout_batch_size=4,
+        group_size=2,
+    )
+
+    assert first_batch == [{"id": 0}, {"id": 1}]
+    assert wrap_batch == [{"id": 0}, {"id": 1}]
+
+
+def test_format_swanlab_metrics_prefixes_scalars_and_detaches_tensors():
+    metrics = _format_swanlab_metrics(
+        {"loss": torch.tensor(1.5), "token_entropy": 2.0},
+        prefix="train",
+    )
+
+    assert metrics == {
+        "train/loss": 1.5,
+        "train/token_entropy": 2.0,
+    }
+
+
+def test_save_checkpoint_writes_model_tokenizer_optimizer_and_config(tmp_path):
+    class DummyModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.tensor([1.0]))
+
+        def save_pretrained(self, output_dir):
+            (output_dir / "model.txt").write_text("model")
+
+    class DummyTokenizer:
+        def save_pretrained(self, output_dir):
+            (output_dir / "tokenizer.txt").write_text("tokenizer")
+
+    model = DummyModel()
+    tokenizer = DummyTokenizer()
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+
+    checkpoint_dir = _save_checkpoint(
+        model=model,
+        tokenizer=tokenizer,
+        optimizer=optimizer,
+        output_dir=tmp_path,
+        step=100,
+        cfg={"checkpoint": {"save_interval": 100}},
+    )
+
+    assert checkpoint_dir == tmp_path / "step_000100"
+    assert (checkpoint_dir / "model.txt").read_text() == "model"
+    assert (checkpoint_dir / "tokenizer.txt").read_text() == "tokenizer"
+    state = torch.load(checkpoint_dir / "training_state.pt", weights_only=False)
+    assert state["step"] == 100
+    assert state["config"]["checkpoint"]["save_interval"] == 100
 
 
 def test_tokenize_prompt_and_output(numpy_snapshot, prompt_strs, output_strs, tokenizer):

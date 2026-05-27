@@ -18,3 +18,14 @@ grpo:
   max_grad_norm: 1.0
   eval_interval: 10
   num_rollout_steps: 200
+
+logging:
+  log_interval: 1
+  swanlab:
+    enabled: true
+    project: cs336-alignment-grpo
+    experiment_name: olmo-2-1b-grpo
+
+checkpoint:
+  output_dir: checkpoints/grpo
+  save_interval: 100
