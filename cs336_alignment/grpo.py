@@ -203,6 +203,7 @@ def grpo_train_step(
         torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
   
     optimizer.step()
+    optimizer.zero_grad()
 
     metadata["loss"] = loss.detach().item()
     metadata["token_entropy"] = token_entropy

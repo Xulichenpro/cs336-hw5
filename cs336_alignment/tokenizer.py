@@ -7,37 +7,45 @@ def tokenize_prompt_and_output(
     output_strs: list[str],
     tokenizer: PreTrainedTokenizer,
 ) -> dict[str, torch.Tensor]:
-    
-    prompt = tokenizer(
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token = tokenizer.eos_token
+
+    prompt_ids = tokenizer(
         prompt_strs,
         add_special_tokens=False,
         padding=False,
-    )
-    prompt = prompt["input_ids"]
+    )["input_ids"]
 
-    input_idx = [
-        [i,j - 1]  for i,p in enumerate(prompt) for j in range(1, len(p))
-    ]
-    
-    input_idx = torch.tensor(input_idx)
-    
-    text = [
-        input + output for input,output in zip(prompt_strs, output_strs)
-    ]
-    token_ids = tokenizer(
-        text,
+    output_ids = tokenizer(
+        output_strs,
         add_special_tokens=False,
-        padding=True,
-        return_tensors="pt",
-    )
-    token_ids = token_ids["input_ids"]
+        padding=False,
+    )["input_ids"]
 
-    input_ids = token_ids[:,0:-1]
-    labels = token_ids[:,1:]
+    combined_ids = []
+    prompt_lens = []
 
+    for p, o in zip(prompt_ids, output_ids):
+        ids = p + o
+        combined_ids.append(ids)
+        prompt_lens.append(len(p))
 
-    response_mask = labels != tokenizer.pad_token_id
-    response_mask[input_idx[:, 0], input_idx[:, 1]]  = False
+    max_len = max(len(ids) for ids in combined_ids)
+    pad_id = tokenizer.pad_token_id
+
+    token_ids = torch.tensor([
+        ids + [pad_id] * (max_len - len(ids))
+        for ids in combined_ids
+    ], dtype=torch.long)
+
+    input_ids = token_ids[:, :-1]
+    labels = token_ids[:, 1:]
+
+    response_mask = labels != pad_id
+
+    for i, prompt_len in enumerate(prompt_lens):
+        prompt_label_len = max(prompt_len - 1, 0)
+        response_mask[i, :prompt_label_len] = False
 
     return {
         "input_ids": input_ids,
