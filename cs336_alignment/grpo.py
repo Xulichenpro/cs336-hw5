@@ -31,6 +31,7 @@ def grpo_train_step(
     
     batch_size = len(repeated_ground_truths)
     micro_batch_size = batch_size // gradient_accumulation_steps
+    device = model.device
 
     assert batch_size % gradient_accumulation_steps == 0
     assert micro_batch_size % group_size == 0
@@ -46,9 +47,9 @@ def grpo_train_step(
             rollout_responses[t * micro_batch_size: (t + 1) * micro_batch_size],
             tokenizer,
         )
-        input_ids = token_dict["input_ids"]
-        labels = token_dict["labels"]
-        response_mask = token_dict["response_mask"]
+        input_ids = token_dict["input_ids"].to(device)
+        labels = token_dict["labels"].to(device)
+        response_mask = token_dict["response_mask"].to(device)
 
         logp_dict = get_response_log_probs(
             model,
@@ -62,6 +63,7 @@ def grpo_train_step(
             rollout_responses[t * micro_batch_size: (t + 1) * micro_batch_size],
             repeated_ground_truths[t * micro_batch_size: (t + 1) * micro_batch_size],
         )
+        rewards = rewards.to(device)
         metadata["avg_rewards"] += rewards_meta["avg_total_reward"] * micro_batch_size / batch_size
         metadata["avg_format_rewards"] += rewards_meta["avg_format_reward"] * micro_batch_size / batch_size
 
@@ -95,11 +97,12 @@ def grpo_train_step(
         micro_loss.backward()
         loss += micro_loss.detach()
 
-    torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
+    if max_grad_norm is not None:
+        torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
   
     optimizer.step()
 
-    metadata["loss"] = loss.detach()
+    metadata["loss"] = loss.detach().item()
     metadata["max_grad_norm"] = max_grad_norm
     
     return loss, metadata

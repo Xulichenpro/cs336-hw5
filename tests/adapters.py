@@ -365,7 +365,7 @@ def run_grpo_train_step(
                 Dict with metadata from the underlying loss call, gradient norm
                 before clipping, and any other statistics you might want to log.
     """
-    return run_grpo_train_step(
+    return grpo_train_step(
             model,
             tokenizer,
             optimizer,
